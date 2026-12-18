@@ -1,0 +1,229 @@
+name: RekanASN CI/CD Pipeline
+
+on:
+  pull_request:
+    branches: [dev, qa, main]
+  push:
+    branches: [dev, qa, main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "22"
+  VERCEL_CLI_VERSION: "41.4.1"
+
+jobs:
+  # ==========================================================================
+  # 1. Quality Gate: Lint, Typecheck, Prisma Validate & Unit Tests (Vitest)
+  # ==========================================================================
+  quality-gate:
+    name: Lint, Typecheck & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate Prisma schema
+        env:
+          DATABASE_URL: "postgresql://ci:ci@localhost:5432/rekanasn_ci"
+          DIRECT_URL: "postgresql://ci:ci@localhost:5432/rekanasn_ci"
+        run: pnpm prisma validate
+
+      - name: Generate Prisma client
+        run: pnpm prisma generate
+
+      - name: TypeScript strict check
+        run: pnpm typecheck
+
+      - name: ESLint
+        run: pnpm lint
+
+      - name: Run Unit Tests (Scoring BKN, Rule-Based Talent, Authz, Webhook)
+        run: pnpm test:unit
+
+  # ==========================================================================
+  # 2. Deploy Development (Branch: dev -> DB Dev + Midtrans Sandbox)
+  # ==========================================================================
+  deploy-dev:
+    name: Deploy to Development
+    needs: quality-gate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    environment: development
+    runs-on: ubuntu-latest
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "pnpm"
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Run Prisma Migrate Deploy (Dev DB)
+        env:
+          DATABASE_URL: ${{ secrets.DEV_DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.DEV_DIRECT_URL }}
+        run: pnpm prisma migrate deploy
+
+      - name: Install pinned Vercel CLI
+        run: npm install -g vercel@${{ env.VERCEL_CLI_VERSION }}
+
+      - name: Pull Vercel Preview/Dev Env & Build
+        run: |
+          vercel pull --yes --environment=preview
+          vercel build
+
+      - name: Deploy Prebuilt to Dev Preview
+        run: vercel deploy --prebuilt --yes
+
+  # ==========================================================================
+  # 3. Deploy QA/Staging + E2E Smoke (Branch: qa -> DB Staging + Sandbox)
+  # ==========================================================================
+  deploy-qa:
+    name: Deploy to QA/Staging & E2E Tests
+    needs: quality-gate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa'
+    environment: staging
+    runs-on: ubuntu-latest
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "pnpm"
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Run Prisma Migrate Deploy (QA/Staging DB)
+        env:
+          DATABASE_URL: ${{ secrets.QA_DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.QA_DIRECT_URL }}
+        run: pnpm prisma migrate deploy
+
+      - name: Install pinned Vercel CLI
+        run: npm install -g vercel@${{ env.VERCEL_CLI_VERSION }}
+
+      - name: Pull QA Env, Build & Deploy
+        id: deploy_qa
+        run: |
+          vercel pull --yes --environment=preview
+          vercel build
+          echo "url=$(vercel deploy --prebuilt --yes)" >> $GITHUB_OUTPUT
+
+      - name: Install Playwright Browsers
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run Playwright E2E Suite against QA
+        env:
+          BASE_URL: ${{ steps.deploy_qa.outputs.url }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: pnpm test:e2e
+
+  # ==========================================================================
+  # 4. Production Two-Phase Release (Branch: main -> Stage -> Verify -> Promote)
+  # ==========================================================================
+  stage-production:
+    name: Stage Production (Migrate + Prebuilt --skip-domain)
+    needs: quality-gate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: ubuntu-latest
+    outputs:
+      deployment_url: ${{ steps.deploy_prod.outputs.url }}
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "pnpm"
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Run Expand-Only Prisma Migrate Deploy (Prod DB)
+        env:
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+          DIRECT_URL: ${{ secrets.PROD_DIRECT_URL }}
+        run: pnpm prisma migrate deploy
+
+      - name: Install pinned Vercel CLI
+        run: npm install -g vercel@${{ env.VERCEL_CLI_VERSION }}
+
+      - name: Pull Production Env, Build & Stage without Assigning Domain
+        id: deploy_prod
+        run: |
+          vercel pull --yes --environment=production
+          vercel build --prod
+          echo "url=$(vercel deploy --prebuilt --prod --skip-domain --yes)" >> $GITHUB_OUTPUT
+
+  verify-production-stage:
+    name: Smoke Test Staged Production Build
+    needs: stage-production
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "pnpm"
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run Critical Smoke Tests (Health, Auth, CAT Timer, Payment Guard)
+        env:
+          BASE_URL: ${{ needs.stage-production.outputs.deployment_url }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: pnpm test:e2e:smoke
+
+  promote-production:
+    name: Promote Verified Production Build
+    needs: [stage-production, verify-production-stage]
+    environment: production
+    runs-on: ubuntu-latest
+    env:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+    steps:
+      - name: Install pinned Vercel CLI
+        run: npm install -g vercel@${{ env.VERCEL_CLI_VERSION }}
+
+      - name: Instant Atomic Promote to Production Domain
+        run: vercel promote ${{ needs.stage-production.outputs.deployment_url }} --yes

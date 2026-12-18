@@ -1,0 +1,678 @@
+// ============================================================================
+// RekanASN — Prisma Schema (PostgreSQL)
+// ============================================================================
+// Prinsip desain:
+// 1. Primary Key: UUIDv7 (@default(uuid(7)) @db.Uuid) — time-ordered, bebas
+//    fragmentasi B-Tree, hemat 16-byte di PostgreSQL.
+// 2. Timestamp: @db.Timestamptz(3) pada seluruh DateTime (server-authoritative
+//    untuk timer CAT & zona waktu Asia/Jakarta pada Daily Streak).
+// 3. Indexing: Seluruh Foreign Key diindeks secara eksplisit; composite index
+//    disusun equality-first sesuai pola query Leaderboard, Diagnostik, dan CAT.
+// 4. Integrity: Partial unique index tambahan (mis. 1 attempt aktif per paket
+//    per user) didefinisikan di prisma/sql/custom_constraints.sql.
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ============================================================================
+// ENUMS
+// ============================================================================
+
+enum UserRole {
+  USER
+  CONTENT_EDITOR
+  ADMIN
+}
+
+enum SubscriptionTier {
+  FREE
+  PREMIUM_LIFETIME
+}
+
+enum EducationLevel {
+  SMA_SMK
+  D3
+  D4_S1
+  S2
+  S3
+}
+
+enum QuestionCategory {
+  TWK
+  TIU
+  TKP
+}
+
+enum QuestionDifficulty {
+  EASY
+  MEDIUM
+  HARD
+}
+
+enum TryoutPackageType {
+  MINI_SIMULATION
+  FULL_TRYOUT
+  DRILL_SUBTOPIC
+}
+
+enum AttemptStatus {
+  IN_PROGRESS
+  SUBMITTED
+  AUTO_SUBMITTED
+  ABANDONED
+}
+
+enum DuelStatus {
+  WAITING_OPPONENT
+  IN_PROGRESS
+  COMPLETED
+  EXPIRED
+}
+
+enum CompetitivenessLevel {
+  LOW
+  MEDIUM
+  HIGH
+  VERY_HIGH
+}
+
+enum NarrativeSource {
+  RULE_TEMPLATE
+  GEMINI_AI
+}
+
+enum PaymentProviderType {
+  MIDTRANS
+  XENDIT
+  TRIPAY
+  MANUAL_ADMIN
+}
+
+enum TransactionStatus {
+  PENDING
+  SETTLEMENT
+  EXPIRE
+  CANCEL
+  DENY
+  REFUND
+}
+
+enum FormationType {
+  UMUM
+  CUMLAUDE
+  DISABILITAS
+  PUTRA_PUTRI_PAPUA
+}
+
+enum ImportFormat {
+  CSV
+  JSON
+}
+
+enum ImportMode {
+  DRY_RUN
+  COMMIT
+}
+
+enum ImportJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+// ============================================================================
+// 1. AUTHENTICATION & USER DOMAIN (Auth.js Compatible + UU PDP)
+// ============================================================================
+
+model User {
+  id               String           @id @default(uuid(7)) @db.Uuid
+  email            String           @unique
+  emailVerified    DateTime?        @map("email_verified") @db.Timestamptz(3)
+  passwordHash     String?          @map("password_hash")
+  name             String?
+  image            String?
+  role             UserRole         @default(USER)
+  tier             SubscriptionTier @default(FREE)
+  premiumActivatedAt DateTime?      @map("premium_activated_at") @db.Timestamptz(3)
+
+  // Rate limit Gemini API (maks 2x per akun sesuai PRD)
+  aiNarrativeUsageCount Int         @default(0) @map("ai_narrative_usage_count")
+
+  // Soft delete / UU PDP deletion request tracking
+  deletedAt        DateTime?        @map("deleted_at") @db.Timestamptz(3)
+  createdAt        DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  // Relations
+  accounts            Account[]
+  sessions            Session[]
+  profile             Profile?
+  attempts            Attempt[]
+  challengedDuels     DuelRoom[]              @relation("DuelChallenger")
+  opponentDuels       DuelRoom[]              @relation("DuelOpponent")
+  wonDuels            DuelRoom[]              @relation("DuelWinner")
+  talentTestResults   TalentTestResult[]
+  dailyStreak         DailyStreak?
+  streakCompletions   DailyStreakCompletion[]
+  transactions        Transaction[]
+  activatedTxs        Transaction[]           @relation("TxActivatedByAdmin")
+  auditLogs           AuditLog[]              @relation("AuditActor")
+  importJobs          ImportJob[]
+
+  @@index([tier, createdAt(sort: Desc)])
+  @@index([role])
+  @@index([deletedAt])
+  @@map("users")
+}
+
+model Account {
+  id                String  @id @default(uuid(7)) @db.Uuid
+  userId            String  @map("user_id") @db.Uuid
+  type              String
+  provider          String
+  providerAccountId String  @map("provider_account_id")
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+  @@map("accounts")
+}
+
+model Session {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  sessionToken String   @unique @map("session_token")
+  userId       String   @map("user_id") @db.Uuid
+  expires      DateTime @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expires])
+  @@map("sessions")
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime @db.Timestamptz(3)
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+// Profil terpisah & terindeks untuk segmentasi retargeting + kepatuhan UU PDP
+model Profile {
+  id                  String          @id @default(uuid(7)) @db.Uuid
+  userId              String          @unique @map("user_id") @db.Uuid
+  fullName            String          @map("full_name")
+  displayName         String?         @map("display_name") // Nama panggilan / inisial untuk leaderboard
+  isAnonymousOnBoard  Boolean         @default(false) @map("is_anonymous_on_board")
+
+  // Validasi & normalisasi +62xxxxxxxxxx
+  whatsappNormalized  String          @map("whatsapp_normalized")
+  educationLevel      EducationLevel  @map("education_level")
+  major               String
+  province            String          // Provinsi domisili (filter leaderboard & retargeting)
+  targetMinistryId    String?         @map("target_ministry_id") @db.Uuid
+  targetMinistryName  String?         @map("target_ministry_name") // Fallback jika instansi belum ada di master
+
+  // Kepatuhan UU PDP (persetujuan eksplisit)
+  pdpConsentGiven     Boolean         @default(false) @map("pdp_consent_given")
+  pdpConsentAt        DateTime?       @map("pdp_consent_at") @db.Timestamptz(3)
+  marketingOptIn      Boolean         @default(false) @map("marketing_opt_in")
+  onboardingCompleted Boolean         @default(false) @map("onboarding_completed")
+
+  createdAt           DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user           User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  targetMinistry MinistryProfile? @relation(fields: [targetMinistryId], references: [id], onDelete: SetNull)
+
+  @@index([whatsappNormalized])
+  @@index([province, targetMinistryId])
+  @@index([educationLevel, major])
+  @@index([targetMinistryId])
+  @@index([marketingOptIn, province])
+  @@map("profiles")
+}
+
+// ============================================================================
+// 2. BANK SOAL, TAKSONOMI 2 TINGKAT & PAKET TRYOUT
+// ============================================================================
+
+model SubTopic {
+  id          String           @id @default(uuid(7)) @db.Uuid
+  category    QuestionCategory
+  slug        String           @unique
+  name        String           // Contoh: Silogisme, Penalaran Analitis, Nasionalisme, Pelayanan Publik
+  description String?          @db.Text
+  sortOrder   Int              @default(0) @map("sort_order")
+  isActive    Boolean          @default(true) @map("is_active")
+  createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  questions       Question[]
+  drillPackages   TryoutPackage[]
+
+  @@index([category, sortOrder])
+  @@map("sub_topics")
+}
+
+model Question {
+  id            String             @id @default(uuid(7)) @db.Uuid
+  category      QuestionCategory
+  subTopicId    String             @map("sub_topic_id") @db.Uuid
+  difficulty    QuestionDifficulty @default(MEDIUM)
+
+  // Konten soal
+  stem          String             @db.Text
+  imageUrl      String?            @map("image_url") // Untuk soal Figural TIU
+  // Format JSON tervalidasi Zod:
+  // [{ key: "A"|"B"|"C"|"D"|"E", text: string, imageUrl?: string, tkpScore?: 1..5 }]
+  optionsJson   Json               @map("options_json")
+  correctOption String?            @map("correct_option") // "A".."E" untuk TWK/TIU; null untuk TKP
+  explanation   String             @db.Text
+
+  // Manajemen akses & deduplikasi bulk import
+  isFreePool    Boolean            @default(false) @map("is_free_pool") // Pool 200 soal gratis
+  isActive      Boolean            @default(true) @map("is_active")
+  contentHash   String             @unique @map("content_hash") // SHA-256 normalisasi stem+options
+  sourceTag     String?            @map("source_tag") // Mis. "FR-2024", "BKN-MODUL-1"
+
+  createdAt     DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  subTopic         SubTopic                @relation(fields: [subTopicId], references: [id], onDelete: Restrict)
+  packageQuestions TryoutPackageQuestion[]
+  attemptAnswers   AttemptAnswer[]
+
+  @@index([category, subTopicId, isActive])
+  @@index([isFreePool, category, isActive])
+  @@index([subTopicId])
+  @@map("questions")
+}
+
+model TryoutPackage {
+  id              String            @id @default(uuid(7)) @db.Uuid
+  slug            String            @unique
+  title           String
+  description     String?           @db.Text
+  type            TryoutPackageType
+  isPremium       Boolean           @default(false) @map("is_premium")
+  durationMinutes Int               @map("duration_minutes") // 100 menit untuk Full Tryout, 15-20 untuk Mini
+  questionCount   Int               @map("question_count")   // 110 untuk Full, 10-20 untuk Mini
+  subTopicId      String?           @map("sub_topic_id") @db.Uuid // Diisi jika type = DRILL_SUBTOPIC
+  isPublished     Boolean           @default(false) @map("is_published")
+  publishedAt     DateTime?         @map("published_at") @db.Timestamptz(3)
+  createdAt       DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime          @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  subTopic         SubTopic?               @relation(fields: [subTopicId], references: [id], onDelete: SetNull)
+  packageQuestions TryoutPackageQuestion[]
+  attempts         Attempt[]
+
+  @@index([type, isPublished, isPremium])
+  @@index([subTopicId])
+  @@map("tryout_packages")
+}
+
+model TryoutPackageQuestion {
+  id         String @id @default(uuid(7)) @db.Uuid
+  packageId  String @map("package_id") @db.Uuid
+  questionId String @map("question_id") @db.Uuid
+  orderIndex Int    @map("order_index")
+
+  package  TryoutPackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  question Question      @relation(fields: [questionId], references: [id], onDelete: Restrict)
+
+  @@unique([packageId, questionId])
+  @@unique([packageId, orderIndex])
+  @@index([questionId])
+  @@map("tryout_package_questions")
+}
+
+// ============================================================================
+// 3. SISTEM CAT SKD, PASSING GRADE & PERINGKAT NASIONAL
+// ============================================================================
+
+model PassingGradeConfig {
+  id            String        @id @default(uuid(7)) @db.Uuid
+  year          Int           // Mis. 2026 / 2027
+  formationType FormationType @default(UMUM) @map("formation_type")
+  twkMin        Int           @map("twk_min")   // Default BKN Umum: 65
+  tiuMin        Int           @map("tiu_min")   // Default BKN Umum: 80
+  tkpMin        Int           @map("tkp_min")   // Default BKN Umum: 166
+  totalMin      Int           @map("total_min") // Default BKN Umum: 311
+  isActive      Boolean       @default(true) @map("is_active")
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  attempts Attempt[]
+
+  @@unique([year, formationType])
+  @@index([isActive, formationType])
+  @@map("passing_grade_configs")
+}
+
+model Attempt {
+  id                   String        @id @default(uuid(7)) @db.Uuid
+  userId               String        @map("user_id") @db.Uuid
+  packageId            String        @map("package_id") @db.Uuid
+  passingGradeConfigId String        @map("passing_grade_config_id") @db.Uuid
+  status               AttemptStatus @default(IN_PROGRESS)
+
+  // Server-authoritative timer
+  startedAt            DateTime      @default(now()) @map("started_at") @db.Timestamptz(3)
+  expiresAt            DateTime      @map("expires_at") @db.Timestamptz(3)
+  submittedAt          DateTime?     @map("submitted_at") @db.Timestamptz(3)
+  durationSeconds      Int?          @map("duration_seconds")
+
+  // Skor & Kelulusan (dihitung di server saat submit)
+  twkScore             Int           @default(0) @map("twk_score")
+  tiuScore             Int           @default(0) @map("tiu_score")
+  tkpScore             Int           @default(0) @map("tkp_score")
+  totalScore           Int           @default(0) @map("total_score")
+  isPassed             Boolean       @default(false) @map("is_passed")
+
+  // Hanya attempt pertama per paket yang masuk Peringkat Nasional
+  isFirstAttempt       Boolean       @default(false) @map("is_first_attempt")
+
+  // Denormalisasi ringan untuk filter Leaderboard super cepat tanpa JOIN berat
+  provinceSnapshot     String?       @map("province_snapshot")
+  ministryIdSnapshot   String?       @map("ministry_id_snapshot") @db.Uuid
+
+  createdAt            DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user               User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  package            TryoutPackage      @relation(fields: [packageId], references: [id], onDelete: Restrict)
+  passingGradeConfig PassingGradeConfig @relation(fields: [passingGradeConfigId], references: [id], onDelete: Restrict)
+  answers            AttemptAnswer[]
+
+  // Composite Index Leaderboard Nasional (Tie-Break: totalScore DESC, tkpScore DESC, durationSeconds ASC, submittedAt ASC)
+  @@index([packageId, isFirstAttempt, status, totalScore(sort: Desc), tkpScore(sort: Desc), durationSeconds(sort: Asc), submittedAt(sort: Asc)], name: "attempts_leaderboard_national_idx")
+  // Leaderboard Filter Provinsi
+  @@index([packageId, isFirstAttempt, status, provinceSnapshot, totalScore(sort: Desc), tkpScore(sort: Desc)], name: "attempts_leaderboard_province_idx")
+  // Leaderboard Filter Target Instansi
+  @@index([packageId, isFirstAttempt, status, ministryIdSnapshot, totalScore(sort: Desc), tkpScore(sort: Desc)], name: "attempts_leaderboard_ministry_idx")
+  // Riwayat & Rapor Evaluasi Progres User
+  @@index([userId, status, submittedAt(sort: Desc)])
+  @@index([userId, packageId, status])
+  @@index([passingGradeConfigId])
+  @@map("attempts")
+}
+
+model AttemptAnswer {
+  id               String   @id @default(uuid(7)) @db.Uuid
+  attemptId        String   @map("attempt_id") @db.Uuid
+  questionId       String   @map("question_id") @db.Uuid
+  selectedOption   String?  @map("selected_option") // "A".."E" atau null jika belum/dikosongkan
+  isDoubtful       Boolean  @default(false) @map("is_doubtful") // Status Ragu-ragu (#C27803)
+  timeSpentSeconds Int      @default(0) @map("time_spent_seconds")
+  earnedPoints     Int      @default(0) @map("earned_points") // 0 atau 5 (TWK/TIU), 0..5 (TKP)
+
+  // Resolusi konflik autosave (timestamp terbaru menang)
+  clientUpdatedAt  DateTime @map("client_updated_at") @db.Timestamptz(3)
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  attempt  Attempt  @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  question Question @relation(fields: [questionId], references: [id], onDelete: Restrict)
+
+  @@unique([attemptId, questionId])
+  @@index([questionId])
+  @@map("attempt_answers")
+}
+
+// ============================================================================
+// 4. DUEL SOAL 1V1 ASINKRON
+// ============================================================================
+
+model DuelRoom {
+  id                  String     @id @default(uuid(7)) @db.Uuid
+  roomCode            String     @unique @map("room_code") // Mis. "RKN-7X9K"
+  status              DuelStatus @default(WAITING_OPPONENT)
+  questionCount       Int        @map("question_count") // 10 atau 20
+  durationSeconds     Int        @map("duration_seconds") // Timer identik untuk kedua pemain
+  questionIdsJson     Json       @map("question_ids_json") // Array UUID soal identik
+
+  // Pemain 1 (Penantang)
+  challengerId        String     @map("challenger_id") @db.Uuid
+  challengerScore     Int?       @map("challenger_score")
+  challengerAccuracy  Float?     @map("challenger_accuracy")
+  challengerDuration  Int?       @map("challenger_duration")
+  challengerAnswers   Json?      @map("challenger_answers") // Disembunyikan dari lawan hingga COMPLETED
+  challengerStartedAt DateTime   @default(now()) @map("challenger_started_at") @db.Timestamptz(3)
+  challengerDoneAt    DateTime?  @map("challenger_done_at") @db.Timestamptz(3)
+
+  // Pemain 2 (Lawan — satu room hanya bisa diklaim satu lawan)
+  opponentId          String?    @map("opponent_id") @db.Uuid
+  opponentScore       Int?       @map("opponent_score")
+  opponentAccuracy    Float?     @map("opponent_accuracy")
+  opponentDuration    Int?       @map("opponent_duration")
+  opponentAnswers     Json?      @map("opponent_answers")
+  opponentStartedAt   DateTime?  @map("opponent_started_at") @db.Timestamptz(3)
+  opponentDoneAt      DateTime?  @map("opponent_done_at") @db.Timestamptz(3)
+
+  // Hasil
+  winnerId            String?    @map("winner_id") @db.Uuid
+  isDraw              Boolean    @default(false) @map("is_draw")
+  expiresAt           DateTime   @map("expires_at") @db.Timestamptz(3) // 24 jam setelah penantang selesai
+
+  createdAt           DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  challenger User  @relation("DuelChallenger", fields: [challengerId], references: [id], onDelete: Cascade)
+  opponent   User? @relation("DuelOpponent", fields: [opponentId], references: [id], onDelete: SetNull)
+  winner     User? @relation("DuelWinner", fields: [winnerId], references: [id], onDelete: SetNull)
+
+  @@index([challengerId, createdAt(sort: Desc)])
+  @@index([opponentId, createdAt(sort: Desc)])
+  @@index([status, expiresAt])
+  @@index([winnerId])
+  @@map("duel_rooms")
+}
+
+// ============================================================================
+// 5. TES MINAT BAKAT & REKOMENDASI INSTANSI
+// ============================================================================
+
+model MinistryProfile {
+  id                   String               @id @default(uuid(7)) @db.Uuid
+  slug                 String               @unique
+  name                 String               // Contoh: Kementerian Keuangan, Bappenas, Sekretariat Kabinet
+  shortName            String               @map("short_name") // Contoh: Kemenkeu, Bappenas
+  hasVerticalUnits     Boolean              @map("has_vertical_units") // Filter eksplisit "tanpa mutasi daerah"
+  competitivenessLevel CompetitivenessLevel @default(HIGH) @map("competitiveness_level")
+
+  // Array tag terstruktur untuk Rule-Based Scoring deterministik
+  workStyleTags        String[]             @map("work_style_tags")       // ["analitis", "kebijakan", "lapangan", "pelayanan"]
+  careerPriorityTags   String[]             @map("career_priority_tags")  // ["stabilitas_lokasi", "tukin_tinggi", "beasiswa", "dampak_sosial"]
+  relevantMajors       String[]             @map("relevant_majors")       // ["Hukum", "Ekonomi", "Informatika", "Semua Jurusan"]
+  typicalFormations    String[]             @map("typical_formations")    // ["Analis Kebijakan", "Pranata Komputer"]
+  description          String               @db.Text
+  isActive             Boolean              @default(true) @map("is_active")
+
+  createdAt            DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime             @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  targetedByProfiles Profile[]
+
+  @@index([hasVerticalUnits, isActive])
+  @@map("ministry_profiles")
+}
+
+model TalentTestResult {
+  id                        String          @id @default(uuid(7)) @db.Uuid
+  userId                    String          @map("user_id") @db.Uuid
+  answersHash               String          @map("answers_hash") // SHA-256 jawaban + filter untuk cache Gemini
+  answersJson               Json            @map("answers_json") // Tanpa PII (tidak ada nama/email/WA)
+  noVerticalUnitsOnly       Boolean         @default(false) @map("no_vertical_units_only")
+  recommendedMinistriesJson Json            @map("recommended_ministries_json") // Top 3-5 hasil rule-based + skor kecocokan
+  aiNarrative               String?         @map("ai_narrative") @db.Text
+  narrativeSource           NarrativeSource @default(RULE_TEMPLATE) @map("narrative_source")
+  createdAt                 DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([answersHash])
+  @@map("talent_test_results")
+}
+
+// ============================================================================
+// 6. GAMIFIKASI: DAILY STREAK (WIB) & TRIVIA HARIAN
+// ============================================================================
+
+model DailyStreak {
+  id                String   @id @default(uuid(7)) @db.Uuid
+  userId            String   @unique @map("user_id") @db.Uuid
+  currentStreak     Int      @default(0) @map("current_streak")
+  longestStreak     Int      @default(0) @map("longest_streak")
+  weeklyActiveDays  Int      @default(0) @map("weekly_active_days") // Reset mingguan untuk Top 10 Streak Mingguan
+  lastCompletedDate String?  @map("last_completed_date") // Format "YYYY-MM-DD" dalam zona Asia/Jakarta (WIB)
+  updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([weeklyActiveDays(sort: Desc), currentStreak(sort: Desc)], name: "daily_streaks_weekly_top10_idx")
+  @@index([lastCompletedDate])
+  @@map("daily_streaks")
+}
+
+// Set 3-4 soal deterministik per tanggal WIB (sama untuk seluruh pengguna)
+model DailyStreakSet {
+  id              String   @id @default(uuid(7)) @db.Uuid
+  dateWib         String   @unique @map("date_wib") // Format "YYYY-MM-DD" Asia/Jakarta
+  questionIdsJson Json     @map("question_ids_json") // 3-4 UUID soal
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  completions DailyStreakCompletion[]
+
+  @@map("daily_streak_sets")
+}
+
+model DailyStreakCompletion {
+  id          String   @id @default(uuid(7)) @db.Uuid
+  userId      String   @map("user_id") @db.Uuid
+  streakSetId String   @map("streak_set_id") @db.Uuid
+  dateWib     String   @map("date_wib") // "YYYY-MM-DD"
+  correctCount Int     @map("correct_count")
+  totalCount   Int     @map("total_count")
+  completedAt DateTime @default(now()) @map("completed_at") @db.Timestamptz(3)
+
+  user      User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  streakSet DailyStreakSet @relation(fields: [streakSetId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, dateWib]) // Mencegah klaim ganda di hari WIB yang sama
+  @@index([streakSetId])
+  @@index([dateWib])
+  @@map("daily_streak_completions")
+}
+
+model DailyTrivia {
+  id              String   @id @default(uuid(7)) @db.Uuid
+  scheduledDate   String?  @unique @map("scheduled_date") // "YYYY-MM-DD" WIB; null = pool fallback rotasi acak
+  category        QuestionCategory
+  title           String
+  content         String   @db.Text
+  sourceReference String?  @map("source_reference")
+  isActive        Boolean  @default(true) @map("is_active")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([isActive, scheduledDate])
+  @@map("daily_trivia")
+}
+
+// ============================================================================
+// 7. PEMBAYARAN, AUDIT LOG & ADMIN BULK IMPORT
+// ============================================================================
+
+model Transaction {
+  id                    String              @id @default(uuid(7)) @db.Uuid
+  userId                String              @map("user_id") @db.Uuid
+  provider              PaymentProviderType @default(MIDTRANS)
+  providerOrderId       String              @unique @map("provider_order_id") // Idempotency key internal
+  providerTransactionId String?             @unique @map("provider_transaction_id") // Idempotency key dari Midtrans
+  amountIdr             Int                 @default(20000) @map("amount_idr") // Rp20.000 utuh (Int)
+  status                TransactionStatus   @default(PENDING)
+  paymentMethod         String?             @map("payment_method") // qris, bca_va, gopay, manual_transfer
+  snapToken             String?             @map("snap_token")
+  snapRedirectUrl       String?             @map("snap_redirect_url")
+  rawWebhookPayload     Json?               @map("raw_webhook_payload")
+  paidAt                DateTime?           @map("paid_at") @db.Timestamptz(3)
+
+  // Aktivasi manual oleh admin (jika diperlukan)
+  activatedByAdminId    String?             @map("activated_by_admin_id") @db.Uuid
+  adminNote             String?             @map("admin_note")
+
+  createdAt             DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime            @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user             User  @relation(fields: [userId], references: [id], onDelete: Restrict)
+  activatedByAdmin User? @relation("TxActivatedByAdmin", fields: [activatedByAdminId], references: [id], onDelete: SetNull)
+
+  @@index([userId, status, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@index([activatedByAdminId])
+  @@map("transactions")
+}
+
+model AuditLog {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  actorId    String?  @map("actor_id") @db.Uuid
+  action     String   // Mis. "MANUAL_PREMIUM_ACTIVATE", "USER_EXPORT_CSV", "PASSING_GRADE_UPDATE"
+  targetType String   @map("target_type") // Mis. "User", "Transaction", "PassingGradeConfig"
+  targetId   String?  @map("target_id")
+  metadata   Json?    // Before/after snapshot, alasan perubahan
+  ipAddress  String?  @map("ip_address")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  actor User? @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([actorId, createdAt(sort: Desc)])
+  @@index([targetType, targetId])
+  @@index([action, createdAt(sort: Desc)])
+  @@map("audit_logs")
+}
+
+model ImportJob {
+  id              String          @id @default(uuid(7)) @db.Uuid
+  uploadedById    String          @map("uploaded_by_id") @db.Uuid
+  fileName        String          @map("file_name")
+  fileFormat      ImportFormat    @map("file_format")
+  mode            ImportMode      @default(DRY_RUN)
+  status          ImportJobStatus @default(PENDING)
+  totalRows       Int             @default(0) @map("total_rows")
+  validRows       Int             @default(0) @map("valid_rows")
+  insertedRows    Int             @default(0) @map("inserted_rows")
+  duplicateRows   Int             @default(0) @map("duplicate_rows")
+  errorRows       Int             @default(0) @map("error_rows")
+  errorReportJson Json?           @map("error_report_json") // [{ row: number, field: string, message: string }]
+  startedAt       DateTime?       @map("started_at") @db.Timestamptz(3)
+  completedAt     DateTime?       @map("completed_at") @db.Timestamptz(3)
+  createdAt       DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  uploadedBy User @relation(fields: [uploadedById], references: [id], onDelete: Restrict)
+
+  @@index([uploadedById, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@map("import_jobs")
+}
